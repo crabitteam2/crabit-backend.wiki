@@ -1,0 +1,63 @@
+# 위시 생명주기 구현
+
+> 문서 탐색: 전체 문서와 권위 경계는 [백엔드 Wiki 홈](Home)에서 확인한다. 이 페이지는 구현된 생명주기를 설명하는 독자용 게시본이며, 목표 HTTP 계약은 저장소의 [api/openapi.yaml](https://github.com/crabitteam2/crabit-backend/blob/main/api/openapi.yaml)에 있다.
+
+## 지원 작업
+
+백엔드는 계약을 변경하지 않고 `api/openapi.yaml`에 정의된 기존 7개 위시 생명주기 작업을 구현한다.
+
+- 생성, 목록 조회, 상세 조회
+- 원자적인 JSON Merge Patch
+- 명시적인 완료와 포기
+- tombstone 삭제
+
+모든 작업은 인증된 학생의 활성 Card Balance Account와 학원 범위 안에서 수행된다. 다른 학생이나 학원이
+소유한 계정은 찾을 수 없는 것으로 처리한다. 삭제된 Wish는 목록과 상세 조회에서 제외한다.
+
+## 상태와 동시성
+
+새 Wish는 카드 잔액을 알고 있는지와 무관하게 금액 0, `IN_PROGRESS`, `PRIVATE` 상태로 시작한다. 목표 금액을
+바꾸면 현재 금액을 기준으로 `IN_PROGRESS`와 `AMOUNT_REACHED`를 다시 계산한다. 목표 날짜만으로 상태가
+자동 전이되지는 않는다.
+
+Patch, 완료, 포기는 Wish를 잠근 상태에서 `expectedVersion`을 비교한다. 삭제는 정수 `If-Match` 값을
+비교한다. 오래된 version은 `VERSION_CONFLICT`, decode된 음수 version은 `INVALID_VERSION`을 반환한다.
+
+Merge Patch는 필드 생략과 명시적인 `targetDate: null`을 구분한다. 전달된 모든 필드는 한 트랜잭션에서
+적용되고 JPA version은 한 번 증가한다. 어느 한 필드라도 Wish 불변 조건을 위반하면 전달된 변경 전체를
+rollback한다.
+
+## 시간과 최종 효과
+
+Application command는 주입된 UTC `Clock`에서 한 instant를 사용한다. 생성 시 `createdAt`과 `updatedAt`을
+같은 instant로 설정한다. 변경 시 `updatedAt`을 갱신하고, 명시적 완료는 `completedAt`도 설정한다.
+`actualDurationSeconds`는 영속화된 생성·완료 instant에서 계산한다.
+
+완료는 `AMOUNT_REACHED`에서만 허용된다. 포기는 두 활성 상태에서 모두 가능하며 Wish를 영구적으로
+비공개로 만든다. Tombstone 삭제는 생명주기 상태와 원래 목적 snapshot을 보존하면서 이후 조회에서 숨긴다.
+
+완료, 포기, 삭제는 한 트랜잭션에서 계정과 Wish를 잠근다. 남은 Wish 금액은 전액 반환하고 이유별로 정확히
+하나의 Ledger Event를 기록한다. 반환액이 0인 포기나 삭제는 합성 event를 만들지 않는다. 기존 잔액 mismatch와
+Shared Card 동기화 hook도 같은 트랜잭션 안에서 실행한다.
+
+## 멱등성
+
+생성, 완료, 포기, 삭제에는 `Idempotency-Key`가 필요하다. Namespace는 학생별이며 영구적이다. 잠긴 student
+행은 전달된 key를 기준으로 immutable 응답 record를 JSONB object에 저장한다. 각 record에는 작업, 대상,
+canonical request fingerprint, 최초 status, 응답 Wish, Ledger Event ID가 들어간다.
+
+같은 요청을 재실행하면 최초 status와 body를 `Idempotency-Replayed: true`와 함께 반환한다. 다른 작업, 대상,
+canonical request에 같은 key를 재사용하면 `IDEMPOTENCY_KEY_REUSED`를 반환한다. 조회와 쓰기 전에 student
+namespace를 잠그므로 동시에 들어온 같은 command도 mutation을 한 번만 수행한다.
+
+## 검증
+
+집중 검증 명령은 다음과 같다.
+
+```text
+./gradlew test --tests '*WishLifecycleTest' --tests '*WishCommandApiIT' --tests '*WishOwnershipIT' --tests '*WishTerminalTransitionIT' --console=plain
+```
+
+이 PostgreSQL 기반 suite는 생명주기 생성과 patch rollback, API pagination과 validation, 소유자·학원 격리,
+주입된 시간, 낙관적 동시성, 멱등 재실행, 명시적 최종 전이, tombstone 숨김, Ledger Event 효과를 검증한다.
+전체 회귀 검증 명령은 `./gradlew test --console=plain`이다.
