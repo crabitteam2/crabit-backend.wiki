@@ -12,7 +12,7 @@
 |---|---|---|
 | `account` | Student, Academy, Academy Membership, Card Balance Account 소유권 | 없음 |
 | `relationship` | Friendship, Student Block, 현재 Relationship Context 판정과 변경 | `relationship -> account` |
-| `wish` | Wish, Ledger Event, Balance Observation, Balance Adjustment Case, Shared Card | `wish -> account` |
+| `wish` | Wish, Representative Wish Selection, Ledger Event, Balance Observation, Balance Adjustment Case, Shared Card | `wish -> account` |
 
 Repository Interface는 해당 Aggregate와 같은 Module에 둔다. 현재 Repository마다 Spring Data JPA Adapter 하나만 있으므로 별도의 전역 `persistence` 패키지나 pass-through port를 만들지 않는다. 이를 통해 하나의 규칙을 바꿀 때 관련 Implementation과 테스트가 같은 위치에 머무르는 Locality를 유지한다. DB 테이블명, FK, check, index는 Java 패키지와 독립적이며 이 구조 변경으로 달라지지 않는다.
 
@@ -93,6 +93,10 @@ erDiagram
         varchar deleted_purpose_snapshot
         bigint version
     }
+    REPRESENTATIVE_WISH_SELECTION {
+        uuid account_id PK,FK
+        uuid wish_id FK
+    }
     LEDGER_EVENT {
         uuid id PK
         uuid account_id FK
@@ -162,6 +166,8 @@ erDiagram
     LEDGER_EVENT o|--o| BALANCE_OBSERVATION : proves_nonzero_change
     CARD_BALANCE_ACCOUNT ||--o{ WISH : allocates
     ACADEMY ||--o{ WISH : permanently_scopes
+    CARD_BALANCE_ACCOUNT ||--o| REPRESENTATIVE_WISH_SELECTION : chooses
+    WISH ||--o| REPRESENTATIVE_WISH_SELECTION : selected_as
     CARD_BALANCE_ACCOUNT ||--o{ LEDGER_EVENT : records
     BALANCE_OBSERVATION o|--o| LEDGER_EVENT : authorizes_deposit_once
     LEDGER_EVENT o|--o{ LEDGER_EVENT : corrects
@@ -178,6 +184,7 @@ erDiagram
 ```
 
 `card_balance_account`는 실물 카드가 아니라 학생과 학원에 귀속된 논리 계정이다. 카드 재발급은 이 식별자를 바꾸지 않는다. `wish.account_id`와 `wish.academy_id`는 생성 후 변경하지 않는다.
+`representative_wish_selection`은 계정별 현재 대표 선택만 저장한다. `account_id`가 PK이므로 활성 카드 계정 하나에 선택 row는 최대 하나이고, `(wish_id, account_id)` 복합 FK가 대표 위시를 반드시 같은 계정에 묶는다. 선택 이력, timestamp, 원장 사건, 알림은 저장하지 않는다. 닫힌 계정에는 선택을 남길 수 없고, 선택된 위시는 삭제되지 않은 `IN_PROGRESS` 또는 `AMOUNT_REACHED` 상태여야 한다. 활성 위시가 정확히 하나인 열린 계정은 그 위시를 반드시 대표로 선택한다.
 `wish(account_id, academy_id)`는 `card_balance_account(id, academy_id)`를 함께 참조하는 복합 FK다. 따라서 존재하는 계정 ID를 사용하더라도 다른 학원의 위시를 연결할 수 없다. 같은 원칙으로 `ledger_wish_effect(event_id, account_id)`와 `(wish_id, account_id)`, 조정 case의 opening/resolution 및 `balance_adjustment_case_event`, observation의 이전 성공 조회와 잔액 변경 event, 입금 원장의 proof, 보정 원장의 원사건을 모두 계정 ID와 함께 복합 FK로 묶는다. 입금 proof는 `(observation_id, account_id, status, lookup_method)` candidate key를 참조하고 local check가 `WISH_DEPOSIT`에만 `SUCCEEDED`, `PRE_DEPOSIT`을 강제한다. observation ID의 기존 nullable unique도 유지해 동일 성공 조회를 두 입금 event가 영구 재사용하지 못한다. observation은 이전 관측의 실제 잔액과 event의 type/delta/occurred_at도 복합 FK에 포함하여 `observed_at`과 정확히 같은 시각의 원장 사실만 참조한다. 조정 case는 `opening_balance_observation_id/account_id/opened_at` 복합 FK로 같은 계정·같은 시각의 성공 관측을 필수 origin으로 삼는다. 실제 감소가 origin이면 선택적 opening event가 그 관측의 정확한 `CARD_BALANCE_CHANGE` ID/type/delta/time과 일치해야 하고 음수여야 한다. opening event가 없으면 별도 first-success 복합 proof가 그 관측이 Unknown Card Balance에서 온 최초 성공임을 강제한다. friendship의 양쪽 학생도 `(student_id, academy_id)`로 membership을 참조한다. 원장 projection, 조정 회차, 잔액 관측, 친구 관계는 다른 계정이나 학원의 사실을 참조할 수 없다.
 
 ERD의 조정 case → event-link와 case → outbox 관계는 DB가 강제할 수 있는 `0..*`, `0..1` cardinality로 그렸다. 도메인/JPA lifecycle은 실제 감소가 있을 때만 첫 `OPENING_DECREASE` link를 추가하고, 최초 성공 부족이면 event link 없이 시작한다. 두 경우 모두 outbox 하나를 같은 트랜잭션에 추가하고 해결 시 resolution link를 마지막에 추가한다. FK와 unique만으로 부모 행에 자식이 반드시 존재한다고 과장하지 않는다.
@@ -194,6 +201,7 @@ ERD의 조정 case → event-link와 case → outbox 관계는 DB가 강제할 �
 | `card_balance_account` | `student_id`, `academy_id`, `opened_at`, `closed_at`, `balance_lookup_version`, `version` | 학생-학원별 활성 논리 계정은 최대 하나. `closed_at IS NULL`이 활성 계정이며 계정 행이 자금 변경의 잠금 경계다. 모든 잔액 조회 시도는 성공·실패와 무관하게 `balance_lookup_version`을 증가시킨다. |
 | `balance_observation` | `account_id`, `status`, `lookup_method`, `actual_card_balance`, `failure_code`, `account_lookup_version`, `first_successful`, `previous_successful_observation_id`, `previous_successful_balance`, `balance_change_event_id`, `balance_change_event_type`, `balance_change_event_delta`, `observed_at` | 첫 성공은 account별 nullable-unique marker로 하나뿐이며 0원이 아니면 `0원 → 관측액`의 정확한 `CARD_BALANCE_CHANGE` event를 연결한다. 이후 성공은 같은 계정의 직전 성공 ID와 실제 잔액을 복합 FK로 연결한다. event ID는 nullable unique라 재사용할 수 없고 event type/delta/occurred_at 복합 FK와 local check가 정확한 관측 차이와 시각을 강제한다. 서비스가 기록한 모든 성공/실패에는 account별 unique 양수 `account_lookup_version`이 있어 현재 시도를 식별한다. 0원 변화와 실패에는 event가 없다. |
 | `wish` | `account_id`, `academy_id`, `purpose`, `target_amount`, `wish_amount`, `state`, `visibility`, `target_date`, `created_at`, `completed_at`, `deleted_at`, `deleted_purpose_snapshot`, `version` | 생성 계정과 학원에 영구 귀속. `target_date`는 선택 입력이고 활성 상태에서 수정·삭제할 수 있다. `created_at`은 생성 시 자동 기록하며 `completed_at`은 명시적 완료 시 자동 기록한다. 실제 소요 기간은 두 timestamp의 차이로 파생한다. 활성/상태/금액 및 tombstone 규칙은 아래 표를 따른다. |
+| `representative_wish_selection` | `account_id`, `wish_id` | 계정별 현재 대표 위시 0개 또는 1개를 저장한다. `account_id` PK가 계정당 단일 선택을 강제하고 `(wish_id, account_id)` 복합 FK가 같은 계정의 위시만 허용한다. 열린 계정의 활성 위시가 정확히 하나면 그 위시가 대표여야 하며, 대표는 삭제되지 않은 활성 위시여야 한다. |
 | `ledger_event` | `account_id`, `event_type`, `account_delta`, `occurred_at`, `deposit_balance_observation_id`, `deposit_observation_status`, `deposit_observation_lookup_method`, `correction_of_event_id` | 실제 사건 하나를 나타내는 append-only 원장 사실. `WISH_DEPOSIT`는 ID·account·`SUCCEEDED`·`PRE_DEPOSIT`을 묶은 복합 FK로 정확한 observation을 필수 참조하고 observation ID nullable unique로 한 번만 사용한다. 다른 event type은 세 proof 열을 가질 수 없다. 수정/삭제 대신 보정 사건을 원사건에 연결한다. |
 | `ledger_wish_effect` | `event_id`, `account_id`, `wish_id`, `wish_purpose_snapshot`, `wish_delta` | 한 원장 사건을 위시 히스토리에 투영한다. event와 Wish가 같은 계정임을 복합 FK로 보장한다. `(event_id, wish_id)`는 유일하며 이동은 동일 event의 음수/양수 effect 두 개다. 목적 snapshot으로 삭제 뒤에도 문맥을 보존한다. |
 | `balance_adjustment_case` | `account_id`, `opening_balance_observation_id`, 선택적 `opening_event_id/type/delta`, `opened_shortage`, `status`, `resolution_event_id`, 시간 | 같은 계정·같은 시각의 성공 observation이 필수 origin이다. 실제 감소 origin이면 observation의 정확한 음수 `CARD_BALANCE_CHANGE`를 선택적으로 함께 참조한다. event가 없으면 origin observation이 최초 성공임을 first-success 복합 proof로 강제한다. resolution은 사용자 해결 또는 자연 해소를 만든 원장 event다. 각 origin observation과 opening/resolution event ID는 재사용할 수 없고, `OPEN`일 때만 event를 추가하며 해결 뒤에는 불변이다. |
@@ -211,6 +219,8 @@ ERD의 조정 case → event-link와 case → outbox 관계는 DB가 강제할 �
 | `ABANDONED` | `amount = 0` | 최종 | 금액/상태 변경 불가; 삭제 가능 |
 
 항상 `target_amount > 0`이고 `0 <= wish_amount <= target_amount`다. 완료와 포기는 남은 금액을 같은 트랜잭션에서 계정으로 전액 반환하고 상태를 최종화한다. 완료할 때만 `completed_at`을 기록하며 생성 시각보다 이를 수 없다. `actual_duration`은 별도 저장하지 않고 `completed_at - created_at`으로 계산한다. 포기한 위시에는 완료 시각이 없다. 삭제는 상태 전이가 아닌 독립 command다. 현재 상태를 그대로 보존하면서 남은 금액을 전액 반환하고 `wish_amount = 0`, `deleted_at`, `deleted_purpose_snapshot`을 기록한다. 반환액이 0이면 0원 `ledger_event`를 만들지 않는다. 삭제는 물리 삭제가 아니며 일반 활성 조회에서 제외하고 화면에서는 `삭제된 위시`로 표시한다. 기존 `ledger_wish_effect.wish_purpose_snapshot`과 FK 참조는 유지한다. 완료 위시를 삭제해도 `target_date`, `created_at`, `completed_at`은 보존한다.
+
+대표 위시는 `IN_PROGRESS` 또는 `AMOUNT_REACHED` 위시만 가능하다. 활성 위시가 없다가 하나 생기거나 완료·포기·삭제 결과 하나만 남으면 그 위시를 자동 선택한다. 기존 대표 A가 유효한 동안 새 활성 위시 B를 만들어도 A를 유지하며, 사용자가 B를 선택할 때만 같은 트랜잭션에서 A를 B로 교체한다. 현재 대표 재선택은 성공하는 no-op이고 명시적 해제는 제공하지 않는다. 대표가 terminal 상태가 되거나 삭제되거나 계정이 닫히면 선택을 제거하며, 그 결과 활성 위시가 정확히 하나 남을 때만 자동 대표를 다시 만든다.
 
 `Wish`가 위 규칙을 생성/복원/전이 시 검증하고, Flyway의 PostgreSQL migration은 다음 check를 동일하게 적용한다.
 
@@ -251,13 +261,16 @@ CHECK (
 
 ## 트랜잭션과 잠금
 
-`WishMoneyCommandService`, `WishEditCommandService`, `CardBalanceObservationService`의 command는 `card_balance_account` 한 행을 `PESSIMISTIC_WRITE`(`SELECT ... FOR UPDATE`)로 잠그는 단일 `@Transactional` 경계다. 영향을 받는 위시는 UUID 오름차순으로 잠가 교착 순서를 고정한다. 모든 조회 시도는 계정의 `balance_lookup_version`을 먼저 증가시키고 observation에 같은 version을 기록한다. 입금은 호출자가 명시적으로 전달한 observation ID와 version이 잠긴 계정의 최신 version과 같고, 그 observation이 같은 계정의 성공한 `PRE_DEPOSIT`이며 입금 시각보다 늦지 않고 아직 다른 `WISH_DEPOSIT`을 승인하지 않았을 때만 허용한다. 성공 시 새 event가 observation을 복합 FK로 참조하고 nullable unique가 proof를 영구 소비한다. 계정 잠금은 같은 proof의 동시 입금을 직렬화하며 DB unique가 우회도 막는다. 따라서 `APP_LAUNCH`, 과거 `PRE_DEPOSIT`, 현재 실패보다 앞선 성공, 이미 승인에 사용된 proof는 사용할 수 없다. 이후 단계 실패 시 Wish·event/effect·proof 결속이 모두 같은 트랜잭션에서 rollback되어 해당 proof는 다시 사용할 수 있다. 입금은 사용 가능 금액도 요구하고 열린 mismatch에서는 거부한다. 이동도 열린 mismatch에서 거부한다. 목적·목표 금액·목표일·공개 범위 수정은 열린 mismatch에서 모두 거부하고 성공할 때 현재 `shared_card`를 같은 트랜잭션에서 갱신하거나 제거한다. 출금·완료·포기·삭제는 현재 episode에 같은 event를 연결하고 shortage가 0이 되는 event로 case를 해결한다. 다음을 원자적으로 커밋한다.
+`WishMoneyCommandService`, `WishEditCommandService`, `CardBalanceObservationService`, `RepresentativeWishService`의 command는 `card_balance_account` 한 행을 `PESSIMISTIC_WRITE`(`SELECT ... FOR UPDATE`)로 잠그는 단일 `@Transactional` 경계다. 영향을 받는 위시는 UUID 오름차순으로 잠가 교착 순서를 고정한다. 모든 조회 시도는 계정의 `balance_lookup_version`을 먼저 증가시키고 observation에 같은 version을 기록한다. 입금은 호출자가 명시적으로 전달한 observation ID와 version이 잠긴 계정의 최신 version과 같고, 그 observation이 같은 계정의 성공한 `PRE_DEPOSIT`이며 입금 시각보다 늦지 않고 아직 다른 `WISH_DEPOSIT`을 승인하지 않았을 때만 허용한다. 성공 시 새 event가 observation을 복합 FK로 참조하고 nullable unique가 proof를 영구 소비한다. 계정 잠금은 같은 proof의 동시 입금을 직렬화하며 DB unique가 우회도 막는다. 따라서 `APP_LAUNCH`, 과거 `PRE_DEPOSIT`, 현재 실패보다 앞선 성공, 이미 승인에 사용된 proof는 사용할 수 없다. 이후 단계 실패 시 Wish·event/effect·proof 결속이 모두 같은 트랜잭션에서 rollback되어 해당 proof는 다시 사용할 수 있다. 입금은 사용 가능 금액도 요구하고 열린 mismatch에서는 거부한다. 이동도 열린 mismatch에서 거부한다. 목적·목표 금액·목표일·공개 범위 수정은 열린 mismatch에서 모두 거부하고 성공할 때 현재 `shared_card`를 같은 트랜잭션에서 갱신하거나 제거한다. 출금·완료·포기·삭제는 현재 episode에 같은 event를 연결하고 shortage가 0이 되는 event로 case를 해결한다. 다음을 원자적으로 커밋한다.
 
 1. 위시 금액과 상태 변경
 2. `ledger_event`와 모든 `ledger_wish_effect` 추가 및 입금 event의 one-time observation proof 결속
 3. 성공 observation을 origin으로 한 조정 case 생성·해결 및 실제 발생한 mismatch episode event만 `balance_adjustment_case_event`로 연결
 4. case 최초 생성 시 outbox 한 건 추가
 5. 현재 `shared_card` 갱신·제거
+6. 대표 위시 선택의 유지·원자적 교체·자동 선택·제거
+
+대표 조회와 선택, 위시 lifecycle 전이, 계정 닫기는 모두 account-first 비관 잠금 순서를 사용한다. 같은 계정에서 B/C를 동시에 선택하면 commit 순서로 직렬화되어 마지막으로 commit된 선택 하나만 남는다. 선택과 완료·포기·삭제가 경합해도 deferred 최종 상태 검증이 dangling 대표나 단일 활성 위시의 미선택 상태를 거부한다.
 
 낙관적 `version`은 stale command를 탐지하고, 계정 비관 잠금이 잔액 배분의 직렬화 경계다.
 
@@ -274,6 +287,8 @@ CREATE UNIQUE INDEX uk_adjustment_case_open
 
 `friendship`의 canonical pair, `student_block`의 서로 다른 학생, observation의 first-success/chain/type/delta/nonreuse/account lookup version, 조정 origin observation의 account/time/first-success proof, 선택적 opening decrease의 type/negative-delta/exact-observation proof, episode의 sequence/role/account, 성공/실패 결과 조건은 portable check·unique·composite FK로 mapping되어 있다. 부모 case에 outbox가 반드시 존재한다는 최소 cardinality와 열린 case partial unique는 portable FK만으로 강제할 수 없으므로 전자는 transaction service가, 후자는 PostgreSQL partial index가 맡는다. V3 migration은 legacy `OPENING` link를 `OPENING_DECREASE`로 바꾸고 기존 case의 origin observation을 backfill한다.
 
+V7 migration은 `representative_wish_selection(account_id PK, wish_id)`을 추가한다. account FK와 `(wish_id, account_id)` 복합 FK는 `DEFERRABLE`이고, selection·wish·account 변경 뒤 실행되는 `DEFERRABLE INITIALLY DEFERRED` constraint trigger가 transaction 최종 상태에서 열린 계정, nondeleted Active Wish, singleton 자동 선택 규칙을 검증한다. Wish 최초 생성 뒤 활성 위시가 정확히 하나이면 선택 row를 만들고, 계정 폐쇄 뒤에는 선택을 제거한다. migration backfill도 미폐쇄 계정의 활성 위시가 정확히 하나인 경우만 UUID 정렬로 결정적으로 선택한다.
+
 ## 요구사항 추적표
 
 | Riido 2-42 규칙 | 모델/제약 |
@@ -282,6 +297,7 @@ CREATE UNIQUE INDEX uk_adjustment_case_open
 | 목적·목표 금액·선택 목표일과 생성일 보존 | `wish.purpose`, `target_amount`, `target_date`, `created_at` |
 | 완료일 자동 기록과 실제 소요 기간 계산 | 완료 상태 전용 `wish.completed_at`, `completed_at >= created_at` check, `Wish.actualDuration()` |
 | 학생-학원별 논리 카드 계정 | `card_balance_account`, 활성 partial unique, `CardBalanceAccountRules` |
+| 카드계정별 대표 위시 0..1과 singleton 자동 선택 | `representative_wish_selection.account_id` PK, `(wish_id, account_id)` 복합 FK, V7 deferred constraint trigger, account-first lock, `RepresentativeWishService` |
 | 실제/원장/표시/부족 잔액 분리 | `balance_observation`, `BalanceBreakdown` |
 | 불변 히스토리와 중복 없는 사실 | `ledger_event`, `ledger_wish_effect`, 보정 연결 |
 | 모든 위시 자금 command와 이동 양쪽 기록 | `WishMoneyCommandService`, account/Wish pessimistic lock, 현재 성공 `PRE_DEPOSIT` ID+account lookup version proof, `WISH_DEPOSIT` observation ID+account+`SUCCEEDED`+`PRE_DEPOSIT` 복합 FK와 observation ID nullable unique one-time 결속, command별 event/effect, transfer의 균형 잡힌 effect 둘 |
@@ -291,4 +307,4 @@ CREATE UNIQUE INDEX uk_adjustment_case_open
 | 현재 친구·학원·전역 차단 우선 판정 | UUID 정렬 student-pair 공통 DB lock, boundary 내부 bilateral block 재확인, 모든 academy friendship의 atomic 종료, racing block/befriend 뒤 release-only no-resurrection, 학원별 explicit `befriend` restart, authorization의 current membership 둘 + academy friendship + bilateral no-block DB 재조회 |
 | 삭제 후 상태·원장 문맥과 표시 보존 | 상태 비변경 tombstone + Wish/effect 목적 snapshot, cascade delete 금지 |
 
-`WishDomainInvariantTest`는 observation-only 최초 부족, 이후 eventless origin 거부, 정확한 opening decrease, OPEN-only/시간/role과 첫·이후·0원·실패 observation 규칙을 포함한 순수 불변 조건을 검증한다. `WishPersistenceIntegrityTest`는 current relationship departure/unfriend/bilateral block/cross-academy, 전역 block의 multi-academy atomic 종료와 release/refriend, 입금 observation proof unique, 모든 command event/effect와 shared-card projection, mismatch observation origin/opening decrease/resolution/outbox 및 failed/cross-account/wrong-type/nonnegative/wrong-time 우회를 H2 경계에서 검증한다. `WishMoneyCommandTransactionTest`는 stale proof, replay/concurrency, 강제 실패 rollback, relationship race, 같은 account funds 직렬화를 검증한다. `PersistedCardBalanceSyncServiceTest`는 최초 부족과 반복 조회가 모두 성공하면서 case/outbox 하나만 남기는 회귀를 검증하고, `PostgresMigrationIT`는 legacy case backfill·role 변환·eventless 최초 observation case·Flyway idempotence를 실제 PostgreSQL에서 검증한다.
+`WishDomainInvariantTest`는 observation-only 최초 부족, 이후 eventless origin 거부, 정확한 opening decrease, OPEN-only/시간/role과 첫·이후·0원·실패 observation 규칙을 포함한 순수 불변 조건을 검증한다. `WishPersistenceIntegrityTest`는 current relationship departure/unfriend/bilateral block/cross-academy, 전역 block의 multi-academy atomic 종료와 release/refriend, 입금 observation proof unique, 모든 command event/effect와 shared-card projection, mismatch observation origin/opening decrease/resolution/outbox 및 failed/cross-account/wrong-type/nonnegative/wrong-time 우회를 H2 경계에서 검증한다. `WishMoneyCommandTransactionTest`는 stale proof, replay/concurrency, 강제 실패 rollback, relationship race, 같은 account funds 직렬화와 대표 위시 lifecycle 결속을 검증한다. `RepresentativeWishApiIT`, `RepresentativeWishConcurrencyIT`, `DatabaseConstraintIT`, `PostgresMigrationIT`는 조회·선택 HTTP 계약, 동일 선택 no-op, 계정 경계, 자동 선택, 동시 선택과 lifecycle race, V7 backfill 및 deferred 최종 상태 제약을 PostgreSQL에서 검증한다. `PersistedCardBalanceSyncServiceTest`는 최초 부족과 반복 조회가 모두 성공하면서 case/outbox 하나만 남기는 회귀를 검증하고, `PostgresMigrationIT`는 legacy case backfill·role 변환·eventless 최초 observation case·Flyway idempotence를 실제 PostgreSQL에서 검증한다.
